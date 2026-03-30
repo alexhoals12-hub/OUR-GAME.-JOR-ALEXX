@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Liminal Forest - Fixed Interaction</title>
+    <style>
+        /* Базовые стили */
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background: #87CEEB; 
+            font-family: 'Courier New', Courier, monospace; 
+        }
+        
+        canvas { 
+            display: block; 
+            image-rendering: pixelated; 
+        }
+
+        #overlay {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(255,255,255,0.4);
+            backdrop-filter: blur(5px);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            color: #000;
+            z-index: 1000;
+            cursor: pointer;
+            transition: opacity 0.5s ease;
+        }
+
+        .pixel-border {
+            border: 4px solid #000;
+            padding: 20px;
+            background: #fff;
+            text-align: center;
+            box-shadow: 10px 10px 0px rgba(0,0,0,0.2);
+            pointer-events: none; /* Чтобы клик пролетал сквозь текст в overlay */
+        }
+
+        #scanlines {
+            position: fixed;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: linear-gradient(rgba(255, 255, 255, 0) 50%, rgba(255, 255, 255, 0.05) 50%);
+            background-size: 100% 4px;
+            z-index: 5;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="scanlines"></div>
+
+    <div id="overlay">
+        <div class="pixel-border">
+            <h1 style="margin: 0; font-size: 32px;">SUNNY FOREST</h1>
+            <p>Нажмите, чтобы войти в симуляцию</p>
+        </div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <script>
+        let scene, camera, renderer, clock;
+        let sunLight, ambientLight;
+        const loader = new THREE.TextureLoader();
+        
+        // Текстуры
+        const glitchTextureUrl = 'https://avatars.mds.yandex.net/i?id=6fb7d5fab10769205936fbe6df1f8ffea9d52572-5141403-images-thumbs&n=13';
+        const glitchTex = loader.load(glitchTextureUrl);
+        glitchTex.wrapS = glitchTex.wrapT = THREE.RepeatWrapping;
+        glitchTex.repeat.set(4, 4);
+
+        // Звук исчезновения
+        const vanishSound = new Audio('https://zvukogram.com/index.php?r=site/download&id=72702');
+        vanishSound.volume = 0.8;
+
+        const player = { 
+            speed: 0.03,
+            height: 1.6, 
+            bobbingTimer: 0, 
+            walkingTime: 0,
+            radius: 0.4
+        };
+
+        const stalker = {
+            group: null,
+            spawned: false,
+            isGone: false, 
+            spawnDistance: 45,
+            despawnDistance: 5,
+            vanishTime: 0,
+            isGlitching: false
+        };
+
+        const chunks = new Map();
+        const allTrees = [];
+        const chunkSize = 50;
+        const renderDistance = 2;
+        let gameActive = false;
+
+        // Исходные цвета
+        const originalSkyColor = 0x87CEEB;
+        const originalAmbientIntensity = 0.8;
+        const originalSunIntensity = 1.2;
+
+        const stalkerTexture = loader.load('https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRiwV6ho_e4YsLWwbFEQOW4o8D_1OYdkAaaWQ&s');
+
+        function createNickTexture(text) {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            canvas.width = 512; canvas.height = 128;
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
+            ctx.font = 'bold 48px "Courier New", monospace';
+            const measured = ctx.measureText(text);
+            const padding = 20;
+            const bgWidth = measured.width + padding * 2;
+            const bgHeight = 60;
+            ctx.fillRect((canvas.width - bgWidth) / 2, (canvas.height - bgHeight) / 2, bgWidth, bgHeight);
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillStyle = '#ffffff'; ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.magFilter = THREE.NearestFilter;
+            return texture;
+        }
+
+        const grassTex = loader.load('https://img.freepik.com/free-vector/seamless-green-grass-pattern_1284-52275.jpg', (t) => {
+            t.magFilter = THREE.NearestFilter; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(16, 16);
+        });
+        const leafTex = loader.load('https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRQaNId0VNrOln3d_rcrPeOkj6i216Gz4pgxw&s');
+        const barkTex = loader.load('https://txtrs.ru/textures/bark/bark-1.jpg');
+
+        function init() {
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(originalSkyColor);
+            scene.fog = new THREE.Fog(originalSkyColor, 10, 65);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 150);
+            
+            renderer = new THREE.WebGLRenderer({ antialias: false });
+            renderer.setSize(window.innerWidth / 3, window.innerHeight / 3, false);
+            renderer.domElement.style.width = '100vw';
+            renderer.domElement.style.height = '100vh';
+            document.body.appendChild(renderer.domElement);
+
+            clock = new THREE.Clock();
+            
+            sunLight = new THREE.DirectionalLight(0xffffff, originalSunIntensity);
+            sunLight.position.set(50, 100, 50);
+            scene.add(sunLight);
+            
+            ambientLight = new THREE.AmbientLight(0xffffff, originalAmbientIntensity);
+            scene.add(ambientLight);
+            
+            setupInput();
+            window.addEventListener('resize', onWindowResize);
+            animate();
+        }
+
+        function triggerGlitch() {
+            stalker.isGlitching = true;
+            vanishSound.play();
+            
+            // Меняем небо и туман
+            scene.background = glitchTex;
+            scene.fog.color.set(0x000000);
+            
+            // Всё чернеет
+            sunLight.intensity = 0;
+            ambientLight.intensity = 0.1;
+
+            chunks.forEach(chunk => {
+                chunk.ground.material.map = glitchTex;
+                chunk.ground.material.needsUpdate = true;
+            });
+
+            // Возврат
+            vanishSound.onended = () => {
+                stalker.isGlitching = false;
+                scene.background = new THREE.Color(originalSkyColor);
+                scene.fog.color.set(originalSkyColor);
+                sunLight.intensity = originalSunIntensity;
+                ambientLight.intensity = originalAmbientIntensity;
+                
+                chunks.forEach(chunk => {
+                    chunk.ground.material.map = grassTex;
+                    chunk.ground.material.needsUpdate = true;
+                });
+            };
+        }
+
+        function checkCollision(targetPos) {
+            const treeRadius = 0.5;
+            const minDistance = player.radius + treeRadius;
+            for (let tree of allTrees) {
+                const dx = targetPos.x - tree.x;
+                const dz = targetPos.z - tree.z;
+                if ((dx * dx + dz * dz) < minDistance * minDistance) return true;
+            }
+            return false;
+        }
+
+        function spawnStalker() {
+            stalker.group = new THREE.Group();
+            const stalkerMat = new THREE.MeshBasicMaterial({ map: stalkerTexture, transparent: true, side: THREE.DoubleSide });
+            stalker.mesh = new THREE.Mesh(new THREE.PlaneGeometry(2.5, 3.5), stalkerMat);
+            stalker.group.add(stalker.mesh);
+
+            const nickMat = new THREE.MeshBasicMaterial({ map: createNickTexture('stalker457'), transparent: true, side: THREE.DoubleSide });
+            const nickMesh = new THREE.Mesh(new THREE.PlaneGeometry(4, 1), nickMat);
+            nickMesh.position.y = 2.2; 
+            stalker.group.add(nickMesh);
+            
+            const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+            forward.y = 0; forward.normalize();
+            stalker.group.position.set(camera.position.x + forward.x * stalker.spawnDistance, 1.75, camera.position.z + forward.z * stalker.spawnDistance);
+            
+            scene.add(stalker.group);
+            stalker.spawned = true;
+            stalker.isGone = false;
+        }
+
+        function createTree() {
+            const group = new THREE.Group();
+            const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.4, 4, 6), new THREE.MeshLambertMaterial({ map: barkTex }));
+            trunk.position.y = 2; group.add(trunk);
+            const leafMat = new THREE.MeshLambertMaterial({ map: leafTex });
+            for(let i = 0; i < 3; i++) {
+                const leaf = new THREE.Mesh(new THREE.ConeGeometry(2.0 - i*0.5, 3, 5), leafMat);
+                leaf.position.y = 3.5 + (i * 1.5); group.add(leaf);
+            }
+            return group;
+        }
+
+        function createChunk(cx, cz) {
+            const group = new THREE.Group();
+            const groundMat = new THREE.MeshLambertMaterial({ map: stalker.isGlitching ? glitchTex : grassTex });
+            const ground = new THREE.Mesh(new THREE.PlaneBufferGeometry(chunkSize, chunkSize), groundMat);
+            ground.rotateX(-Math.PI / 2);
+            group.add(ground);
+            for(let i = 0; i < 15; i++) {
+                const tree = createTree();
+                const tx = (Math.random() - 0.5) * (chunkSize - 10);
+                const tz = (Math.random() - 0.5) * (chunkSize - 10);
+                tree.position.set(tx, 0, tz);
+                group.add(tree);
+                allTrees.push({ x: (cx * chunkSize) + tx, z: (cz * chunkSize) + tz });
+            }
+            group.position.set(cx * chunkSize, 0, cz * chunkSize);
+            scene.add(group);
+            return { group, ground };
+        }
+
+        function setupInput() {
+            const overlay = document.getElementById('overlay');
+            const keys = {};
+            
+            document.addEventListener('keydown', (e) => { if(gameActive) keys[e.code] = true; });
+            document.addEventListener('keyup', (e) => { keys[e.code] = false; });
+            
+            // Гарантированное скрытие при клике
+            overlay.addEventListener('mousedown', () => {
+                document.body.requestPointerLock();
+                overlay.style.display = 'none';
+                gameActive = true;
+            });
+
+            document.addEventListener('pointerlockchange', () => {
+                if (document.pointerLockElement) {
+                    overlay.style.display = 'none';
+                    gameActive = true;
+                } else {
+                    overlay.style.display = 'flex';
+                    gameActive = false;
+                }
+            });
+
+            document.addEventListener('mousemove', (e) => {
+                if (document.pointerLockElement && gameActive) {
+                    camera.rotation.y -= e.movementX * 0.003;
+                    camera.rotation.x = Math.max(-1.1, Math.min(1.1, camera.rotation.x - e.movementY * 0.003));
+                }
+            });
+
+            camera.rotation.order = 'YXZ';
+            window.getKeys = () => keys;
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth / 3, window.innerHeight / 3, false);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const delta = clock.getDelta();
+            const now = Date.now();
+            
+            if (gameActive && document.pointerLockElement) {
+                const keys = window.getKeys();
+                const moveDirection = new THREE.Vector3();
+                const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+                const side = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+                forward.y = 0; side.y = 0; forward.normalize(); side.normalize();
+
+                if (keys['KeyW'] || keys['ArrowUp']) moveDirection.add(forward);
+                if (keys['KeyS'] || keys['ArrowDown']) moveDirection.sub(forward);
+                if (keys['KeyA'] || keys['ArrowLeft']) moveDirection.sub(side);
+                if (keys['KeyD'] || keys['ArrowRight']) moveDirection.add(side);
+
+                if (moveDirection.length() > 0) {
+                    player.walkingTime += delta;
+                    moveDirection.normalize().multiplyScalar(player.speed);
+                    const nextPos = camera.position.clone().add(moveDirection);
+                    if (!checkCollision(nextPos)) camera.position.add(moveDirection);
+                    player.bobbingTimer += delta * 8;
+                    camera.position.y = player.height + Math.sin(player.bobbingTimer) * 0.025;
+                } else {
+                    camera.position.y = THREE.MathUtils.lerp(camera.position.y, player.height, 0.1);
+                }
+            }
+
+            // Логика спавна и сталкера
+            if (!stalker.spawned && !stalker.isGone && player.walkingTime > 15) {
+                spawnStalker();
+            }
+
+            if (stalker.spawned && !stalker.isGone) {
+                stalker.group.lookAt(camera.position.x, 1.75, camera.position.z);
+                stalker.group.position.y = 1.75 + Math.sin(now * 0.003) * 0.08;
+
+                if (camera.position.distanceTo(stalker.group.position) < stalker.despawnDistance) {
+                    scene.remove(stalker.group);
+                    stalker.isGone = true;
+                    stalker.spawned = false;
+                    stalker.vanishTime = now;
+                }
+            }
+
+            if (stalker.isGone && !stalker.isGlitching && stalker.vanishTime > 0) {
+                if (now - stalker.vanishTime >= 7000) {
+                    triggerGlitch();
+                    stalker.vanishTime = 0;
+                }
+            }
+
+            // Отрисовка мира
+            const pX = Math.round(camera.position.x / chunkSize);
+            const pZ = Math.round(camera.position.z / chunkSize);
+            for (let x = pX - renderDistance; x <= pX + renderDistance; x++) {
+                for (let z = pZ - renderDistance; z <= pZ + renderDistance; z++) {
+                    const key = `${x},${z}`;
+                    if (!chunks.has(key)) chunks.set(key, createChunk(x, z));
+                }
+            }
+            renderer.render(scene, camera);
+        }
+        window.onload = init;
+    </script>
+</body>
+</html>
